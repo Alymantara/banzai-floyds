@@ -6,6 +6,11 @@ rm-improvements (unreleased; fork Alymantara/banzai-floyds)
 
 Improved reduction for reverberation mapping (see docs/INSTALL_RM.md; all on by default):
 
+- A science frame or standard with no master lamp flat of its own slit width takes the nearest master of another
+  slit for the fringe phase (warning, header L1FRSLIT); lamp flats still use their own slit only. COJ en05 has no
+  clean 6" lamp flat (they reach the ADC ceiling and SaturatedOrdersTest rejects them), so the 6" en05 standard
+  of 20171208 got no flat, no standard was made, and en05 science of Dec 2017 - Jan 2018 failed with "Master
+  STANDARD does not exist".
 - Arcs with an unphysical wavelength solution (wavelength not increasing along an order, or a dispersion more than
   a factor 2 from nominal) are marked bad when made and refused when loaded (the frame is skipped, an arc fits
   without the warm start). The sky fit skips an order with a non-positive dispersion, and `adaptive_knots` raises

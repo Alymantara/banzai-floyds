@@ -829,6 +829,28 @@ class FringeLoader(FLOYDSCalibrationUser):
     def calibration_type(self):
         return 'LAMPFLAT'
 
+    def get_calibration_file_info(self, image):
+        """The master lamp flat of this slit width; for a science frame or standard without one, the nearest master of
+        another slit width. COJ en05 has no clean 6" lamp flat: they all reach the ADC ceiling and SaturatedOrdersTest
+        rejects them, so the en05 6" standard of 20171208 had no flat, no standard master was made, and every en05
+        science frame of Dec 2017 - Jan 2018 failed with "Master STANDARD does not exist" (AVA, Mrk 1220, 26 Nov
+        2026). The fringe phase the lamp gives is fixed to the detector, so a flat through another slit serves."""
+        file_info = super(FringeLoader, self).get_calibration_file_info(image)
+        criteria = list(self.master_selection_criteria)
+        if file_info is not None or image.obstype == 'LAMPFLAT' or 'slit_width' not in criteria:
+            return file_info
+        criteria.remove('slit_width')
+        record = banzai_floyds.dbs.get_cal_record(image, self.calibration_type, criteria,
+                                                  self.runtime_context.db_address)
+        if record is None:
+            return None
+        from banzai_floyds.fringe_masters import _slit
+        other_slit = _slit(record)
+        logger.warning(f'No master lamp flat with the {image.slit_width}" slit; using {record.filename} '
+                       f'({other_slit}" slit) for the fringe phase.', image=image)
+        image.meta['L1FRSLIT'] = (other_slit, '[arcsec] Slit of the fringe flat (no flat of this slit)')
+        return banzai.dbs.cal_record_to_file_info(record)
+
     def do_stage(self, image):
         # The harmonic fringe model takes only the phase from the lamp, and the phase of a single wide-slit flat
         # is noisy where the lamp fringes are weak (6500-7500 A); the stacked master is preferred there.
