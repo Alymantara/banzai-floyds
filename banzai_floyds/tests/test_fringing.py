@@ -856,3 +856,37 @@ def test_get_cal_record_accepts_the_filler_twin_proposal():
                               dateobs=datetime(2026, 11, 15))
     record = get_cal_record(science, 'ARC', ['slit_width'], db_address)
     assert record is not None and record.filename == 'filler_arc.fits'     # not another programme's proprietary arc
+
+
+def test_fringe_loader_falls_back_to_another_slit_when_none_of_this_slit_exists():
+    """COJ en05 (AVA, Mrk 1220, 26 Nov 2026): every 6" lamp flat is saturated and rejected, so the 6" flux standard
+    found no master lamp flat and the whole Dec 2017 - Jan 2018 run had no standard. A frame of a slit without any
+    master takes the nearest master of another slit; a frame of a slit with one keeps it; lamp flats never cross."""
+    public = datetime(2000, 1, 1)
+    db_address = seed_lampflat_database([
+        {'filename': 'en05-2arcsec-master.fits', 'instrument_id': 1, 'is_master': True, 'is_bad': False,
+         'blockid': 1, 'proposal': 'COJ_calib', 'public_date': public, 'dateobs': datetime(2017, 12, 13)},
+        {'filename': 'en05-2arcsec-far-master.fits', 'instrument_id': 1, 'is_master': True, 'is_bad': False,
+         'blockid': 2, 'proposal': 'COJ_calib', 'public_date': public, 'dateobs': datetime(2018, 6, 1)},
+        {'filename': 'other-instrument-6arcsec-master.fits', 'instrument_id': 2, 'is_master': True,
+         'is_bad': False, 'blockid': 3, 'proposal': 'COJ_calib', 'public_date': public,
+         'dateobs': datetime(2017, 12, 8), 'attributes': {'slit_width': '6.0'}},
+    ])
+    stage = FringeLoader(context.Context({'db_address': db_address,
+                                          'CALIBRATION_SET_CRITERIA': {'LAMPFLAT': ['slit_width']}}))
+
+    def frame(slit_width, obstype='SPECTRUM'):
+        return SimpleNamespace(blockid=99, instrument=SimpleNamespace(id=1), slit_width=slit_width,
+                               proposal='COJ_calib', dateobs=datetime(2017, 12, 8), obstype=obstype, meta={})
+
+    standard = frame(6.0)
+    file_info = stage.get_calibration_file_info(standard)
+    assert file_info is not None and file_info['filename'] == 'en05-2arcsec-master.fits'
+    assert standard.meta['L1FRSLIT'][0] == 2.0
+
+    science = frame(2.0)
+    assert stage.get_calibration_file_info(science)['filename'] == 'en05-2arcsec-master.fits'
+    assert 'L1FRSLIT' not in science.meta
+
+    # a lamp flat is stacked and aligned against its own slit's master only
+    assert stage.get_calibration_file_info(frame(6.0, obstype='LAMPFLAT')) is None
