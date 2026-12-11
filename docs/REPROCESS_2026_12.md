@@ -55,12 +55,17 @@ The lamp patterns (`L1IDFRNG` in each header: phase masters or `-w91` lamp flats
 
 ## 2. Deploy the branch
 
+The checkout and the Python environment belong to the `ava` account (`jvhs1` cannot write them), so as `ava`:
+
 ```bash
-cd /data/ava/banzai-floyds          # the VM checkout
-git fetch && git checkout rm-improvements && git pull   # e346baa or later
+cd /data/ava/banzai-floyds          # the VM checkout (detached at 49c7553 until now)
+git fetch && git checkout rm-improvements && git pull
 /data/ava/miniforge3/envs/banzai/bin/pip install -e .
 /data/ava/miniforge3/envs/banzai/bin/python -m pytest -q banzai_floyds/tests --ignore=banzai_floyds/tests/test_e2e.py
 ```
+
+A dry run needs no deployment: from any copy of the code, `PYTHONPATH=<copy> python -m banzai_floyds.recalibrate`
+(the 2026-12-11 dry run ran from `/tmp/jvhs1_recal/bf`).
 
 ## 3. Redshift table
 
@@ -79,21 +84,20 @@ Write into a new folder. Never overwrite the products in place.
 
 ```bash
 P=/data/ava/AVA/data/archive/spectroscopy
-banzai_floyds_recalibrate --standards $P/banzai/processed \
-    --products "$P/*/reduced/*/*-1d.fits.fz" "$P/banzai/processed/*/*/*/processed/*-1d.fits.fz" \
+banzai_floyds_recalibrate --standards $P/banzai/processed --db $P/banzai/floyds.db \
+    --products "$P/*/reduced/*/*-1d.fits.fz" "$P/banzai/processed/**/*-1d.fits.fz" \
     --out /data/ava/recalibrated_2026_12 \
-    --fringe --fringe-roots $P/banzai/processed /data/ava/AVA/data/calibrations \
+    --fringe --fringe-roots $P/banzai/processed \
     --redshifts $BANZAI_FLOYDS_REDSHIFTS --dry-run > dry_run.log 2>&1
-grep -c reproduced dry_run.log; grep differs dry_run.log | head; grep "fringe kept" dry_run.log | sort | uniq -c
 ```
 
-Check before going on:
+Each line reports the median new / stored flux, the relative change at observed H-beta, the number of standards in
+the new ensemble against the stored `L1FLXNST`, their stars, and what happened to the fringe correction. Check:
 
-* `blue reproduced, red reproduced` (rebuilt old ensemble within 0.5 per cent of the stored sensitivity) for most
-  products. Products made before their standards were reduced again show `red differs`, which is expected.
-  Investigate any `blue differs` above about 2 per cent: a standard is missing from `--standards`.
-* The median factor is within a few per cent of 1, and `at observed Hbeta` is about -7 per cent for Feige 110
-  periods and about 0 for EG 274 ones.
+* `at observed Hbeta`: about -7 per cent for Feige 110 periods, -5 to -7 for HZ 44 and BD+28 4211, about 0 for
+  GD71 / EG 274 only.
+* The median new / stored is a grey factor: large where the stored ensemble had fewer standards (`was 3`). PrepSpec
+  rescales the grey level with [O III], so it matters only for absolute fluxes.
 * `fringe redone, largest change 6000-9000 A`: tens of per cent at H-alpha is expected for NGC 4051-like spectra.
   Count every `fringe kept (...)` reason.
 

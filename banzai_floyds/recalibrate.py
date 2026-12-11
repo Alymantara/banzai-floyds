@@ -1,41 +1,44 @@
 """Recalibrate FLOYDS products already reduced, after a change of the flux-standard references (AVA, Dec 2026).
 
-The flux calibration of a product is its counts times an ensemble sensitivity: the median of the grey-normalised
-sensitivities of the FLUX_ENSEMBLE_N = 9 standards of the same camera nearest in time within +-90 d (FluxCalibrator).
-When a standard's reference changes, only its sensitivity changes, so a product can be recalibrated exactly without
-reducing it again:
+A product's fluxes are its counts times sensitivity_correction(ensemble sensitivity, elevation, airmass, exposure)
+(FluxCalibrator), divided in the red order by its telluric model (TelluricCorrector); the counts, the telluric
+model and the header values are all stored in the product, and this reproduces the stored fluxes to machine
+precision (`calibrate_counts`). So the products are recalibrated from their counts, without reducing again:
 
 1. each standard's sensitivity is refitted from its own extracted counts twice, with the reference it was reduced
    with and with the current one (data/standards, including the MASKLINE line masks), and its stored sensitivity is
    multiplied by the ratio of the two refits (approximations shared by both refits, such as the telluric model and
    the line spread, cancel);
-2. each science product's ensemble is rebuilt from the same 9 standards with the old and with the new
-   sensitivities, and its fluxes and errors are multiplied by new / old. If the rebuilt old ensemble does not
-   reproduce the stored one to 0.5 per cent (standards missing from the folders given), the product is reported.
+2. each science product gets the ensemble the pipeline would build today: the FLUX_ENSEMBLE_N = 9 good standards
+   (--db: not is_bad in the calibration database) of its camera nearest in time within +-90 d, with their new
+   sensitivities, grey-normalised as in FluxCalibrator. This does not depend on which standards existed when the
+   product was reduced (many products were reduced before all their standards were: L1FLXNST 3 where 9 exist now),
+   so the level of a product can change by a grey factor as well as the shape; L1FLXNST is updated.
 
-Standards are recalibrated with their own new sensitivity, and their sensitivity quality keywords (L1QSNLN, L1QSNRD)
+Standards are calibrated with their own new sensitivity, and their sensitivity quality keywords (L1QSNLN, L1QSNRD)
 and flags are recomputed. New products are written to a separate folder with the same names; the header records the
-change (L1SNSFIX, L1SNSFAC). The telluric transmission of the products is kept as it was: it is measured inside the
-absorption bands relative to the standard's own continuum there, which a change of reference moves by well under a
-per cent.
+change (L1SNSFIX, L1SNSFAC = median new / stored flux). The telluric model of the products is kept as it was: it is
+measured inside the absorption bands relative to the standards' own continuum there, which a change of reference
+moves by well under a per cent.
 
 With --fringe, the harmonic fringe correction of each science product is also redone with the current fit
 (banzai_floyds.fringe.harmonic_fringe_1d: the target's emission lines masked at its redshift from --redshifts, and
 the amplitude prior blueward of 7000 A), from the product's -2d (BINNED2D, ORDERS, WAVELENGTH, next to the -1d), the
 lamp pattern named in its header (L1IDFRNG, found under --fringe-roots; with its FRINGE_RESIDUAL template when the
-product used one) and its own telluric transmission. Counts, fluxes and errors of the red order are multiplied by
-old / new correction and the new correction is stored. Standards keep their fringe correction (no emission lines;
+product used one) and its own telluric transmission. The red-order counts are multiplied by old / new correction
+before the calibration and the new correction is stored. Standards keep their fringe correction (no emission lines;
 the prior changes it by ~0.2 per cent).
 
 usage:
     banzai_floyds_recalibrate --standards <processed root> [...] --products <glob> [...] --out <dir> [--dry-run]
-                              [--fringe --fringe-roots <dir> [...] --redshifts <csv>]
+                              [--db <floyds.db>] [--fringe --fringe-roots <dir> [...] --redshifts <csv>]
 """
 import argparse
 import datetime
 import glob
 import importlib.resources
 import os
+import sqlite3
 
 import numpy as np
 from astropy.io import fits
@@ -47,7 +50,7 @@ from banzai_floyds.frames import header_coordinate, RA_KEYWORDS, DEC_KEYWORDS
 from banzai_floyds.quality import update_meta
 from banzai_floyds.utils.flux_utils import (airmass_extinction, ensemble_sensitivity, evaluate_sensitivity,
                                             fit_sensitivity, line_imprint, red_runaway, reference_line_mask,
-                                            reference_smoothing_sigma, standard_at_resolution)
+                                            reference_smoothing_sigma, sensitivity_correction, standard_at_resolution)
 
 STANDARDS_DIR = os.path.join(importlib.resources.files('banzai_floyds'), 'data', 'standards')
 SITES = {'coj': 1116.0, 'ogg': 3055.0}
@@ -182,114 +185,139 @@ def collect_standards(roots):
     return standards
 
 
+def good_standards(database):
+    """File names of the standards the pipeline may use (calimages, type STANDARD, not is_bad)."""
+    connection = sqlite3.connect(f'file:{database}?mode=ro', uri=True)
+    try:
+        return {row[0] for row in connection.execute(
+            "select filename from calimages where type='STANDARD' and is_bad=0")}
+    finally:
+        connection.close()
+
+
+def calibrate_counts(extracted, sensitivity, header, telluric):
+    """Fluxes from the counts as the pipeline makes them: FluxCalibrator (counts x sensitivity_correction) then
+    TelluricCorrector (red order / the stored telluric model). Reproduces the stored fluxes to machine precision."""
+    correction = sensitivity_correction(extracted['wavelength'], extracted['order'], sensitivity, header['HEIGHT'],
+                                        header['AIRMASS'], header['EXPTIME'])
+    red = np.asarray(extracted['order']) == 1
+    transmission = np.ones(len(extracted))
+    if telluric is not None and len(telluric) > 0:
+        transmission[red] = np.interp(np.asarray(extracted['wavelength'], float)[red],
+                                      np.asarray(telluric['wavelength'], float),
+                                      np.asarray(telluric['telluric'], float))
+    for weighting in ('optimal', 'unweighted'):
+        raw, error = f'fluxraw_{weighting}', f'fluxrawerr_{weighting}'
+        if raw not in extracted.colnames:
+            continue
+        counts = np.asarray(extracted[raw], float)
+        finite = np.isfinite(counts)
+        flux = np.zeros(len(extracted))
+        flux_error = np.zeros(len(extracted))
+        flux[finite] = counts[finite] * correction[finite] / transmission[finite]
+        flux_error[finite] = np.asarray(extracted[error], float)[finite] * correction[finite] / transmission[finite]
+        extracted[f'flux_{weighting}'] = flux
+        extracted[f'fluxerror_{weighting}'] = flux_error
+    return extracted
+
+
 def recalibrate(standard_roots, product_patterns, out_dir, dry_run=False, days=90.0, n_nearest=9, log=print,
-                fringe=False, fringe_roots=(), redshift_table=None):
+                fringe=False, fringe_roots=(), redshift_table=None, database=None):
+    """Recalibrate products: each standard with its own new sensitivity, each science product with the ensemble the
+    pipeline would build today (the `n_nearest` good standards of its camera within `days`, with their new
+    sensitivities), both from the stored counts. With `fringe`, the science counts first get the new fringe
+    correction. Returns [(name, median new/stored flux, relative change at observed H-beta in per cent, note)]."""
     pairs = references()
     patterns = index_fringe_patterns(fringe_roots) if fringe else {}
     standards = collect_standards(standard_roots)
-    info, old_tables, new_tables = {}, {}, {}
+    if database:
+        allowed = good_standards(database)
+        dropped = len(standards)
+        standards = {k: v for k, v in standards.items() if k in allowed}
+        log(f'{dropped - len(standards)} standards on disk are not good standards in {database}: not used')
+    info, new_tables = {}, {}
     for name, path in standards.items():
         header = fits.getheader(path)
         info[name] = _camera_and_date(header)
-        old_tables[name] = Table(fits.getdata(path, 'SENSITIVITY'))
         star = _star_key(header.get('OBJECT'))
-        new_tables[name] = new_standard_sensitivity(path, *pairs[star]) if star in pairs else old_tables[name]
+        new_tables[name] = (new_standard_sensitivity(path, *pairs[star]) if star in pairs
+                            else Table(fits.getdata(path, 'SENSITIVITY')))
     log(f'{len(standards)} standards; references changed for: {", ".join(sorted(pairs))}')
     products = sorted({p for pattern in product_patterns for p in glob.glob(pattern, recursive=True)})
     report = []
     for path in products:
         name = os.path.basename(path)
-        header = fits.getheader(path)
-        stored = Table(fits.getdata(path, 'SENSITIVITY'))
-        if name in standards:
-            new = new_tables[name]
-            old = stored
-            note = 'standard'
+        with fits.open(path) as hdul:
+            header = hdul[0].header.copy()
+            extracted = Table(hdul['EXTRACTED'].data)
+            telluric = Table(hdul['TELLURIC'].data) if 'TELLURIC' in hdul else None
+        stored_flux = np.asarray(extracted['flux_optimal'], float).copy()
+        is_standard = name in standards or (header.get('OBSTYPE') == 'STANDARD'
+                                            and _star_key(header.get('OBJECT')) in pairs)
+        if is_standard:
+            if name not in new_tables:
+                report.append((name, np.nan, np.nan, 'standard not in the standard set: unchanged'))
+                continue
+            sensitivity, members, note = new_tables[name], 1, 'standard'
         else:
             site, camera, date = _camera_and_date(header)
             nearby = [k for k, (s, c, d) in info.items() if s == site and c == camera
                       and abs((d - date).total_seconds()) <= days * 86400]
             nearby = sorted(nearby, key=lambda k: abs((info[k][2] - date).total_seconds()))[:n_nearest]
-            rebuilt, _ = ensemble_sensitivity([old_tables[k] for k in nearby])
-            new, _ = ensemble_sensitivity([new_tables[k] for k in nearby])
-            if rebuilt is None or new is None:
-                report.append((name, np.nan, np.nan, 'too few standards: unchanged'))
+            sensitivity, _ = ensemble_sensitivity([new_tables[k] for k in nearby],
+                                                  grey_window=settings.FLUX_GREY_WINDOW,
+                                                  clear_fraction=settings.FLUX_GREY_CLEAR_FRACTION)
+            if sensitivity is None:
+                report.append((name, np.nan, np.nan, f'{len(nearby)} standards within {days:.0f} d: unchanged'))
                 continue
-            # the factor is always new / old rebuilt from the same standards on the same grids; the check that the
-            # rebuilt old ensemble reproduces the stored one avoids the water band (9200-9800 A), where ln S falls
-            # by ~13 and interpolating between the standards' grids alone differs by tens of per cent
-            w = np.asarray(stored['wavelength'], float)
-            order_of = np.asarray(stored['order'])
-            check = (w > 3500) & (w < 9000)
-            mismatch = {o: float(np.nanmax(np.abs(_on(rebuilt, o, w[(order_of == o) & check])
-                                                   / np.asarray(stored['sensitivity'], float)[(order_of == o) & check]
-                                                   - 1))) for o in (1, 2)}
-            old = rebuilt
-            # the red order of a product reduced before its standards were last re-reduced (residual fringe
-            # templates) differs from the rebuilt one; the factor, new / old rebuilt, is unaffected
-            note = ', '.join(f'{label} {"reproduced" if mismatch[o] < 0.005 else f"differs {100 * mismatch[o]:.1f} %"}'
-                             for o, label in ((2, 'blue'), (1, 'red')))
-        t = Table(fits.getdata(path, 'EXTRACTED'))
-        factor = np.ones(len(t))
-        for order in (1, 2):
-            sel = np.asarray(t['order']) == order
-            w = np.asarray(t['wavelength'], float)[sel]
-            factor[sel] = _on(new, order, w) / _on(old, order, w)
-        blue = (np.asarray(t['order']) == 2) & (np.abs(np.asarray(t['wavelength'], float) - 4861.3) < 6)
-        at_hbeta = 100 * (float(np.median(factor[blue])) / float(np.median(factor)) - 1) if blue.any() else np.nan
+            members = len(nearby)
+            stars = sorted({str(fits.getheader(standards[k]).get('OBJECT')) for k in nearby})
+            note = f'{members} standards (was {header.get("L1FLXNST")}): {" ".join(stars)}'
         new_fringe, fringe_info = None, None
-        if fringe and name not in standards:
+        if fringe and not is_standard:
             new_fringe, fringe_info = redo_fringe(path, patterns, redshift_table)
             if new_fringe is None:
                 note += f'; fringe kept ({fringe_info})'
             else:
-                change = np.asarray(t['fringe_correction'], float) / new_fringe
-                wave = np.asarray(t['wavelength'], float)
-                red = (np.asarray(t['order']) == 1) & (wave > 6000) & (wave < 9000)
-                stored_bad = (np.asarray(t['order']) == 1) & ~(np.asarray(t['fringe_correction'], float) > 1e-3)
-                note += f'; fringe redone, largest change 6000-9000 A {100 * np.nanmax(np.abs(change[red] - 1)):.0f} %'
-                if stored_bad.any():
-                    note += f' ({stored_bad.sum()} red bins had a zero stored correction: left NaN)'
-        report.append((name, float(np.median(factor)), at_hbeta, note))
-        if dry_run:
-            continue
-        with fits.open(path) as hdul:
-            extracted = Table(hdul['EXTRACTED'].data)
-            for column in ('flux_optimal', 'fluxerror_optimal', 'flux_unweighted', 'fluxerror_unweighted', 'flux',
-                           'fluxerror'):
-                if column in extracted.colnames:
-                    extracted[column] = np.asarray(extracted[column], float) * factor
-            if new_fringe is not None:
-                # counts, fluxes and errors: old / new fringe correction (1 in the blue order)
+                # counts: old / new fringe correction; where the stored correction was zero (the 9300-9700 A water
+                # band of some products) the counts cannot be recovered: NaN
                 old_fringe = np.asarray(extracted['fringe_correction'], float)
-                # where the stored correction was zero (the 9300-9700 A water band of some products) the counts
-                # cannot be recovered: NaN, not inf or 0
                 change = np.where(old_fringe > 1e-3, old_fringe / new_fringe, np.nan)
-                for column in ('fluxraw_optimal', 'fluxrawerr_optimal', 'fluxraw_unweighted', 'fluxrawerr_unweighted',
-                               'flux_optimal', 'fluxerror_optimal', 'flux_unweighted', 'fluxerror_unweighted'):
+                for column in ('fluxraw_optimal', 'fluxrawerr_optimal', 'fluxraw_unweighted', 'fluxrawerr_unweighted'):
                     if column in extracted.colnames:
                         extracted[column] = np.asarray(extracted[column], float) * change
                 extracted['fringe_correction'] = new_fringe
+                wave = np.asarray(extracted['wavelength'], float)
+                red = (np.asarray(extracted['order']) == 1) & (wave > 6000) & (wave < 9000)
+                note += f'; fringe redone, largest change 6000-9000 A {100 * np.nanmax(np.abs(change[red] - 1)):.0f} %'
+                lost = int((~(old_fringe > 1e-3) & (np.asarray(extracted['order']) == 1)).sum())
+                if lost:
+                    note += f' ({lost} red bins NaN)'
+        extracted = calibrate_counts(extracted, sensitivity, header, telluric)
+        ratio = np.asarray(extracted['flux_optimal'], float) / stored_flux
+        good = np.isfinite(ratio) & (stored_flux != 0)
+        median = float(np.median(ratio[good])) if good.any() else np.nan
+        wave = np.asarray(extracted['wavelength'], float)
+        blue = good & (np.asarray(extracted['order']) == 2) & (np.abs(wave - 4861.3) < 6)
+        at_hbeta = 100 * (float(np.median(ratio[blue])) / median - 1) if blue.any() else np.nan
+        report.append((name, median, at_hbeta, note))
+        if dry_run:
+            continue
+        with fits.open(path) as hdul:
             hdul['EXTRACTED'] = fits.BinTableHDU(extracted, header=hdul['EXTRACTED'].header, name='EXTRACTED')
-            sens = Table(new)
-            if name not in standards:
-                # keep the stored sensitivity's level and grid: stored x (new / old)
-                sens = stored.copy()
-                for order in (1, 2):
-                    sel = np.asarray(sens['order']) == order
-                    w = np.asarray(sens['wavelength'], float)[sel]
-                    sens['sensitivity'][sel] = (np.asarray(stored['sensitivity'], float)[sel] * _on(new, order, w)
-                                                / _on(old, order, w))
-            hdul['SENSITIVITY'] = fits.BinTableHDU(sens, header=hdul['SENSITIVITY'].header, name='SENSITIVITY')
+            hdul['SENSITIVITY'] = fits.BinTableHDU(Table(sensitivity), header=hdul['SENSITIVITY'].header,
+                                                   name='SENSITIVITY')
             primary = hdul[0].header
-            if name in standards:
-                blue, red = np.asarray(sens['order']) == 2, np.asarray(sens['order']) == 1
-                wave, values = np.asarray(sens['wavelength'], float), np.asarray(sens['sensitivity'], float)
-                runaway = red_runaway(wave[red], values[red])
-                update_meta(primary, {'L1QSNLN': (round(line_imprint(wave[blue], values[blue]), 2),
+            if is_standard:
+                order_of = np.asarray(sensitivity['order'])
+                w, values = np.asarray(sensitivity['wavelength'], float), np.asarray(sensitivity['sensitivity'], float)
+                runaway = red_runaway(w[order_of == 1], values[order_of == 1])
+                update_meta(primary, {'L1QSNLN': (round(line_imprint(w[order_of == 2], values[order_of == 2]), 2),
                                                   'Sensitivity feature at stellar lines (per cent)'),
                                       'L1QSNRD': (round(runaway, 3) if np.isfinite(runaway) else -1.0,
                                                   'Red-order sensitivity departure from smooth (ln)')})
+            else:
+                primary['L1FLXNST'] = (members, 'Standards in the flux ensemble')
             if new_fringe is not None:
                 lines, redshift, prior = fringe_info['lines'], fringe_info['redshift'], fringe_info['prior']
                 primary['L1FRGEML'] = (' '.join(f'{lo:.0f}-{hi:.0f}' for lo, hi in lines)[:60] or 'none',
@@ -300,11 +328,11 @@ def recalibrate(standard_roots, product_patterns, out_dir, dry_run=False, days=9
                                        'Fringe amplitude prior (ln T sigma, nodes)')
                 primary['L1FRGFIX'] = (RECALIBRATION_VERSION, 'Fringe correction redone (emission lines, prior)')
             primary['L1SNSFIX'] = (RECALIBRATION_VERSION, 'Recalibrated for new standard references')
-            primary['L1SNSFAC'] = (round(float(np.median(factor)), 5), 'Median flux factor of the recalibration')
+            primary['L1SNSFAC'] = (round(median, 5), 'Median new / stored flux of the recalibration')
             os.makedirs(out_dir, exist_ok=True)
             hdul.writeto(os.path.join(out_dir, name), overwrite=True)
     for name, median, hbeta, note in report:
-        log(f'{name}: median factor {median:.4f}, at observed Hbeta {hbeta:+.1f} % relative ({note})')
+        log(f'{name}: median new/stored {median:.4f}, at observed Hbeta {hbeta:+.1f} % relative ({note})')
     return report
 
 
@@ -317,9 +345,10 @@ def main(argv=None):
     parser.add_argument('--fringe', action='store_true', help='also redo the harmonic fringe correction')
     parser.add_argument('--fringe-roots', nargs='*', default=[], help='folders holding the lamp patterns')
     parser.add_argument('--redshifts', help='csv of target redshifts (scripts/make_redshift_table.py)')
+    parser.add_argument('--db', help='calibration database: only its good standards are used, as in the pipeline')
     args = parser.parse_args(argv)
     recalibrate(args.standards, args.products, args.out, dry_run=args.dry_run, fringe=args.fringe,
-                fringe_roots=args.fringe_roots, redshift_table=args.redshifts)
+                fringe_roots=args.fringe_roots, redshift_table=args.redshifts, database=args.db)
 
 
 if __name__ == '__main__':

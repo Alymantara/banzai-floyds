@@ -37,9 +37,11 @@ Improved reduction for reverberation mapping (see docs/INSTALL_RM.md; all on by 
   from their `-2d` (BINNED2D, ORDERS, WAVELENGTH) and their lamp pattern; red bins whose stored correction was zero
   (the 9300-9700 A water band of some products, where the flux was off by up to 10^30) become NaN.
 - `banzai_floyds_recalibrate` (`banzai_floyds/recalibrate.py`): recalibrates products already reduced after a change
-  of references, exactly and without reducing again: each standard's stored sensitivity is scaled by the ratio of its
-  refits with the new and the old reference, each product's 9-standard ensemble is rebuilt with the old and the new
-  sensitivities, and its fluxes are scaled by new / old (`--dry-run` reports the changes).
+  of references, without reducing again: each standard's stored sensitivity is scaled by the ratio of its refits
+  with the new and the old reference, and each product's stored counts are calibrated again with the ensemble the
+  pipeline would build today (9 nearest good standards from `--db`, new sensitivities) and its stored telluric
+  model, which reproduces the stored fluxes to machine precision with the old ensemble. Products reduced before all
+  their standards existed (L1FLXNST below 9) change level as well as shape (`--dry-run` reports the changes).
 
 - A science frame or standard with no master lamp flat of its own slit width takes the nearest master of another
   slit for the fringe phase (warning, header L1FRSLIT); lamp flats still use their own slit only. COJ en05 has no
