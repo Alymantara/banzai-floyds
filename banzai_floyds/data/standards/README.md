@@ -66,3 +66,15 @@ catalogue positions (CAT-RA/CAT-DEC of a FLOYDS frame of each star); the source 
 Not added: L745-46A (no fluxed spectrum at ESO), EG21 (only the low-resolution Hamuy spectrum; see above),
 LTT 3218 / LTT 7987 (the FLOYDS frames have no catalogue position and LTT 3218 moves about 1"/yr).
 
+
+Replaced 3 Dec 2026 (AVA): the ESO 'hststan' spectra of Feige 110, HZ 44, Feige 34 and G 191-B2B are blurrier than
+FLOYDS at the stars' own lines, which the sensitivity then absorbed (up to 11 per cent at H-beta). They are now the
+HST CALSPEC STIS spectra (Bohlin et al. 2020; https://archive.stsci.edu/hlsps/reference-atlases/cdbs/current_calspec/)
+with a `fwhm` column (their resolution, A): feige110_stisnic_008, hz44_stis_006, feige34_stis_006,
+g191b2b_stiswfcnic_004. The previous files are in `superseded/` (used by `banzai_floyds_recalibrate`).
+
+Each file may carry the header keyword MASKLINE: stellar lines that its reference does not reproduce at the FLOYDS
+resolution, as 'wavelength/half-width' (A), left out of the sensitivity fit. Set from the line strength FLOYDS sees
+relative to the reference (>= 1.05; validation on the AVA VM standards 2016-2026): Feige 110, HZ 44, Feige 34,
+BD+28 4211 (its CALSPEC spectrum is 13 A FWHM at H-beta), Feige 66, Feige 67 and GD 108. `scripts/make_standard_references.py`
+rebuilds the files. EG 274, GD 71, GD 153 (X-shooter) reproduce FLOYDS to within 3 per cent and are unchanged.

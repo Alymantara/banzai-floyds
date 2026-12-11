@@ -24,11 +24,14 @@ from banzai.data import ArrayData
 from astropy.io import fits
 import pywt
 from astropy.table import Table
+from astropy.coordinates import SkyCoord
+from astropy import units as u
 from banzai.data import DataTable
 from banzai_floyds.utils.harmonic_fringe_utils import (blended_fringe_phase, harmonic_maps, fit_fringe_harmonic,
                                                       apply_fringe_1d, TELLURIC_1D_MASK, TELLURIC_CORRECTED_MASK,
                                                       JOINT_TELLURIC_MASK, telluric_template_columns,
-                                                      apply_residual_template, bin_columns)
+                                                      apply_residual_template, bin_columns, emission_line_ranges,
+                                                      catalogue_line_ranges, merge_ranges)
 from banzai_floyds.dbs import get_calibration_path
 
 
@@ -894,6 +897,112 @@ class FringeLoader(FLOYDSCalibrationUser):
         return image
 
 
+_REDSHIFT_TABLES = {}
+
+
+def target_redshift(image, table_path):
+    """Redshift of the frame's target from a table (csv: name, ra_deg, dec_deg, redshift) matched by position within
+    30 arcsec, or None. The table is read again when the file changes; an unreadable table only loses the catalogue
+    mask (with one warning), never the reduction."""
+    if not table_path or not os.path.exists(table_path):
+        return None
+    key = (table_path, os.path.getmtime(table_path))
+    if key not in _REDSHIFT_TABLES:
+        try:
+            table = Table.read(table_path, format='csv')
+            _REDSHIFT_TABLES[key] = (SkyCoord(np.asarray(table['ra_deg'], float) * u.deg,
+                                              np.asarray(table['dec_deg'], float) * u.deg),
+                                     np.asarray(table['redshift'], float))
+        except Exception as error:
+            logger.warning(f'Redshift table {table_path} unreadable ({error}); no catalogue lines masked.')
+            _REDSHIFT_TABLES[key] = None
+    if _REDSHIFT_TABLES[key] is None:
+        return None
+    coordinates, redshifts = _REDSHIFT_TABLES[key]
+    try:
+        here = SkyCoord(image.ra * u.deg, image.dec * u.deg)
+    except Exception:
+        return None
+    separation = here.separation(coordinates).arcsec
+    best = int(np.argmin(separation))
+    if separation[best] > 30.0 or not np.isfinite(redshifts[best]):
+        return None
+    return float(redshifts[best])
+
+
+def harmonic_fringe_1d(binned, extracted, fringe, orders, wavelengths, context, telluric=None, redshift=None,
+                       residual_template=None):
+    """The harmonic fringe correction of an extracted spectrum, as HarmonicFringeCorrector applies it (also used by
+    banzai_floyds.recalibrate to redo it on products already reduced).
+
+    `fringe` is the lamp pattern (the phase master's FRINGE), `orders`/`wavelengths` the frame's maps, `binned` its
+    BINNED2D table, `extracted` its extraction before the fringe correction, `telluric` the transmission applied to
+    it (or None), `redshift` the target's (or None), `residual_template` (x, residual) of the slit (or None).
+    Returns None when the fit has too few pixels, else a dict with 'fringe1d' (T - 1 on the rows of `extracted`),
+    'lines' (ranges left out of the fit), 'prior', 'fit', 'used_telluric', 'used_template'."""
+    delta = np.where(fringe > MIN_FRINGE_VALUE, fringe - 1.0, 0.0)
+    phase = blended_fringe_phase(delta, orders, wavelengths, highpass=context.FRINGE_PHASE_HIGHPASS,
+                                 blend=context.FRINGE_PHASE_HIGHPASS_BLEND)
+    maps = harmonic_maps(phase, orders, wavelengths, n_harmonics=context.FRINGE_N_HARMONICS,
+                         fringe_onset=getattr(context, 'FRINGE_HARMONIC_ONSET', 6500.0),
+                         taper=getattr(context, 'FRINGE_HARMONIC_TAPER', 300.0))
+    nodes = tuple(context.FRINGE_HARMONIC_NODES)
+    # The target's emission lines are left out of every fit, and bridged in the high-pass: the strong lines found in
+    # the spectrum and the catalogue lines at the target's redshift (an AGN's H-alpha, [O I], [S II]: through the
+    # high-pass the model would otherwise take them for fringes)
+    in_red = (np.asarray(extracted['order']) == 1) & (np.asarray(extracted['mask']) == 0)
+    lines = merge_ranges(emission_line_ranges(np.asarray(extracted['wavelength'], float)[in_red],
+                                              np.asarray(extracted['fluxraw_optimal'], float)[in_red],
+                                              error=np.asarray(extracted['fluxrawerr_optimal'], float)[in_red]),
+                         catalogue_line_ranges(redshift))
+    prior = getattr(context, 'FRINGE_AMPLITUDE_PRIOR', None)
+    if getattr(context, 'FRINGE_JOINT_TELLURIC', False):
+        # Main fit: fringes jointly with a smooth telluric template (one depth per band), so the fringes inside the
+        # water bands are fitted rather than interpolated; otherwise they end up in the standards' telluric
+        # transmissions and from there in every science spectrum.
+        columns = telluric_template_columns(extracted['wavelength'], extracted['order'],
+                                            sigma=context.FRINGE_TELLURIC_TEMPLATE_SIGMA)
+        fit = fit_fringe_harmonic(binned, extracted, maps, nodes=nodes, mask=JOINT_TELLURIC_MASK + lines,
+                                  bridge=lines, amplitude_prior=prior, extra_columns=columns)
+    else:
+        # Main fit: all telluric bands masked
+        fit = fit_fringe_harmonic(binned, extracted, maps, nodes=nodes, mask=TELLURIC_1D_MASK + lines,
+                                  bridge=lines, amplitude_prior=prior)
+    if fit['coefficients'] is None:
+        return None
+    fringe1d = fit['fringe1d']
+    used_telluric = False
+    if telluric is not None and len(telluric) > 0:
+        # Beyond the 8900 A water band there is no telluric-free stretch to fit: there, fit the spectrum divided by
+        # the telluric transmission and blend it in.
+        wavelength = np.asarray(extracted['wavelength'], float)
+        transmission = np.interp(wavelength, np.asarray(telluric['wavelength'], float),
+                                 np.asarray(telluric['telluric'], float), left=1.0, right=1.0)
+        transmission[np.asarray(extracted['order']) != 1] = 1.0
+        usable = transmission > HarmonicFringeCorrector.MIN_TRANSMISSION
+        work = Table({'order': np.asarray(extracted['order']), 'wavelength': wavelength,
+                      'fluxraw_optimal': np.where(usable, np.asarray(extracted['fluxraw_optimal'], float) /
+                                                  np.where(usable, transmission, 1.0), np.nan)})
+        red = fit_fringe_harmonic(binned, work, maps, nodes=nodes, mask=TELLURIC_CORRECTED_MASK + lines,
+                                  bridge=lines, amplitude_prior=prior)
+        if red['coefficients'] is not None:
+            lo, hi = context.FRINGE_TELLURIC_BLEND
+            weight = np.clip((wavelength - lo) / (hi - lo), 0.0, 1.0)
+            fringe1d = np.exp((1 - weight) * np.log1p(fit['fringe1d']) + weight * np.log1p(red['fringe1d'])) - 1
+            used_telluric = True
+    used_template = False
+    if residual_template is not None:
+        keys, columns = bin_columns(binned)
+        good = np.isfinite(columns)
+        wavelength_key = 'wavelength_arc' if 'wavelength_arc' in extracted.colnames else 'wavelength'
+        x = np.interp(np.asarray(extracted[wavelength_key], float), keys[good], columns[good])
+        factor = apply_residual_template(extracted['wavelength'], x, extracted['order'], *residual_template)
+        fringe1d = (1.0 + fringe1d) * factor - 1.0
+        used_template = True
+    return {'fringe1d': fringe1d, 'lines': lines, 'prior': prior, 'fit': fit, 'used_telluric': used_telluric,
+            'used_template': used_template}
+
+
 class HarmonicFringeCorrector(Stage):
     """Fit and divide out the fringes of the extracted red order with the harmonic model
     (banzai_floyds.utils.harmonic_fringe_utils): the phase comes from the lamp pattern loaded by FringeLoader (the
@@ -910,68 +1019,34 @@ class HarmonicFringeCorrector(Stage):
         if getattr(image, 'fringe', None) is None or image.extracted is None:
             logger.warning('No fringe pattern or extraction; harmonic fringe correction skipped.', image=image)
             return image
-        delta = np.where(image.fringe > MIN_FRINGE_VALUE, image.fringe - 1.0, 0.0)
-        phase = blended_fringe_phase(delta, image.orders.data, image.wavelengths.data,
-                                     highpass=self.runtime_context.FRINGE_PHASE_HIGHPASS,
-                                     blend=self.runtime_context.FRINGE_PHASE_HIGHPASS_BLEND)
-        maps = harmonic_maps(phase, image.orders.data, image.wavelengths.data,
-                             n_harmonics=self.runtime_context.FRINGE_N_HARMONICS,
-                             fringe_onset=getattr(self.runtime_context, 'FRINGE_HARMONIC_ONSET', 6500.0),
-                             taper=getattr(self.runtime_context, 'FRINGE_HARMONIC_TAPER', 300.0))
-        extracted = image.extracted
-        nodes = tuple(self.runtime_context.FRINGE_HARMONIC_NODES)
-        if getattr(self.runtime_context, 'FRINGE_JOINT_TELLURIC', False):
-            # Main fit: fringes jointly with a smooth telluric template (one depth per band), so the fringes
-            # inside the water bands are fitted rather than interpolated; otherwise they end up in the standards'
-            # telluric transmissions and from there in every science spectrum.
-            columns = telluric_template_columns(extracted['wavelength'], extracted['order'],
-                                                sigma=self.runtime_context.FRINGE_TELLURIC_TEMPLATE_SIGMA)
-            fit = fit_fringe_harmonic(image.binned_data, extracted, maps, nodes=nodes, mask=JOINT_TELLURIC_MASK,
-                                      extra_columns=columns)
-        else:
-            # Main fit: all telluric bands masked
-            fit = fit_fringe_harmonic(image.binned_data, extracted, maps, nodes=nodes, mask=TELLURIC_1D_MASK)
-        if fit['coefficients'] is None:
-            logger.warning('Too few good pixels for the harmonic fringe fit; skipped.', image=image)
-            return image
-        fringe1d = fit['fringe1d']
         try:
             telluric = image.telluric
         except AttributeError:
             telluric = None
-        used_telluric = False
-        if telluric is not None and len(telluric) > 0:
-            # Beyond the 8900 A water band there is no telluric-free stretch to fit: there, fit the spectrum
-            # divided by the telluric transmission and blend it in.
-            wavelength = np.asarray(extracted['wavelength'], float)
-            transmission = np.interp(wavelength, np.asarray(telluric['wavelength'], float),
-                                     np.asarray(telluric['telluric'], float), left=1.0, right=1.0)
-            transmission[np.asarray(extracted['order']) != 1] = 1.0
-            usable = transmission > self.MIN_TRANSMISSION
-            work = Table({'order': np.asarray(extracted['order']), 'wavelength': wavelength,
-                          'fluxraw_optimal': np.where(usable, np.asarray(extracted['fluxraw_optimal'], float) /
-                                                      np.where(usable, transmission, 1.0), np.nan)})
-            red = fit_fringe_harmonic(image.binned_data, work, maps, nodes=nodes, mask=TELLURIC_CORRECTED_MASK)
-            if red['coefficients'] is not None:
-                lo, hi = self.runtime_context.FRINGE_TELLURIC_BLEND
-                weight = np.clip((wavelength - lo) / (hi - lo), 0.0, 1.0)
-                fringe1d = np.exp((1 - weight) * np.log1p(fit['fringe1d']) + weight * np.log1p(red['fringe1d'])) - 1
-                used_telluric = True
-        used_template = False
-        if getattr(self.runtime_context, 'FRINGE_RESIDUAL_TEMPLATE', False):
-            template = self.load_residual_template(image)
-            if template is not None:
-                keys, columns = bin_columns(image.binned_data)
-                good = np.isfinite(columns)
-                wavelength_key = 'wavelength_arc' if 'wavelength_arc' in extracted.colnames else 'wavelength'
-                x = np.interp(np.asarray(extracted[wavelength_key], float), keys[good], columns[good])
-                factor = apply_residual_template(extracted['wavelength'], x, extracted['order'], *template)
-                fringe1d = (1.0 + fringe1d) * factor - 1.0
-                used_template = True
+        redshift = target_redshift(image, getattr(self.runtime_context, 'FRINGE_EMISSION_REDSHIFTS', None))
+        template = self.load_residual_template(image) \
+            if getattr(self.runtime_context, 'FRINGE_RESIDUAL_TEMPLATE', False) else None
+        result = harmonic_fringe_1d(image.binned_data, image.extracted, image.fringe, image.orders.data,
+                                    image.wavelengths.data, self.runtime_context, telluric=telluric,
+                                    redshift=redshift, residual_template=template)
+        if result is None:
+            logger.warning('Too few good pixels for the harmonic fringe fit; skipped.', image=image)
+            return image
+        extracted, fringe1d, lines, prior = image.extracted, result['fringe1d'], result['lines'], result['prior']
+        fit, used_telluric, used_template = result['fit'], result['used_telluric'], result['used_template']
         image.extracted = apply_fringe_1d(extracted, fringe1d,
                                           keys=('fluxraw_optimal', 'fluxrawerr_optimal', 'fluxraw_unweighted',
                                                 'fluxrawerr_unweighted'))
         image.meta['L1FRGMET'] = ('harmonic', 'Fringe correction: 2d division or harmonic (1d)')
+        image.meta['L1FRGEML'] = (' '.join(f'{lo:.0f}-{hi:.0f}' for lo, hi in lines)[:60] or 'none',
+                                  'Emission lines left out of the fringe fit (A)')
+        image.meta['L1FRGZ'] = (round(redshift, 5) if redshift is not None else -1.0,
+                                'Redshift of the lines masked in the fringe fit (-1: none)')
+        image.meta['L1FRGPRI'] = (f'{prior[1]:.3f} <= {prior[0]:.0f} A' if prior else 'none',
+                                  'Fringe amplitude prior (ln T sigma, nodes)')
+        if lines:
+            logger.info('Emission lines left out of the harmonic fringe fit: '
+                        + ', '.join(f'{lo:.0f}-{hi:.0f} A' for lo, hi in lines), image=image)
         image.meta['L1FRGTEL'] = (used_telluric, 'Telluric-corrected fit blended in beyond 8850 A')
         image.meta['L1FRGRES'] = (round(float(fit['residual_ratio']), 4),
                                   'Fringe-scale rms after/before the harmonic fit')

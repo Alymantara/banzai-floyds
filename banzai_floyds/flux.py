@@ -8,8 +8,12 @@ from banzai_floyds.quality import grey_vs_ensemble
 from banzai_floyds.utils.flux_utils import flux_calibrate
 import numpy as np
 from banzai_floyds.utils.flux_utils import expected_standard_flux, fit_sensitivity, evaluate_sensitivity
+from banzai_floyds.utils.flux_utils import reference_line_mask, line_imprint, red_runaway
+from banzai.logs import get_logger
 from astropy.table import Table
 from banzai.utils import import_utils
+
+logger = get_logger()
 
 
 class FluxSensitivity(Stage):
@@ -47,6 +51,8 @@ class FluxSensitivity(Stage):
             to_fit = np.logical_and(to_fit, data['fluxraw_optimal'] > 0.0)
             to_fit = np.logical_and(to_fit, np.isfinite(expected_flux))
             to_fit = np.logical_and(to_fit, expected_flux > 0.0)
+            # lines the star's reference does not reproduce at the FLOYDS resolution (MASKLINE): left out and bridged
+            to_fit = np.logical_and(to_fit, reference_line_mask(data['wavelength'], flux_standard))
             log_sensitivity = fit_sensitivity(data['wavelength'][to_fit],
                                               data['fluxraw_optimal'][to_fit] / image.exptime,
                                               data['fluxrawerr_optimal'][to_fit] / image.exptime,
@@ -58,6 +64,18 @@ class FluxSensitivity(Stage):
         # Save the flux normalization to the db
         image.sensitivity = Table({'wavelength': image.extracted['wavelength'].data, 'sensitivity': sensitivity,
                                    'order': sensitivity_order})
+        mask = flux_standard.meta.get('MASKLINE', '')
+        blue, red = sensitivity_order == 2, sensitivity_order == 1
+        wavelength = image.extracted['wavelength'].data
+        imprint = line_imprint(wavelength[blue], sensitivity[blue])
+        runaway = red_runaway(wavelength[red], sensitivity[red])
+        image.meta['L1SNSREF'] = (str(flux_standard.meta.get('SOURCE', ''))[:60], 'Reference spectrum of the standard')
+        image.meta['L1SNSMSK'] = (mask[:60], 'Stellar lines masked in the sensitivity fit (A)')
+        image.meta['L1QSNLN'] = (round(imprint, 2), 'Sensitivity feature at stellar lines (per cent)')
+        image.meta['L1QSNRD'] = (round(runaway, 3) if np.isfinite(runaway) else -1.0,
+                                 'Red-order sensitivity departure from smooth (ln)')
+        logger.info(f'Sensitivity fitted; masked lines: {mask or "none"}; feature at the stellar lines '
+                    f'{imprint:+.1f} per cent; red-order departure {runaway:.2f}', image=image)
         # convert into a FLOYDSStandardFrame
         image.obstype = 'STANDARD'
         calibration_frame_class = import_utils.import_attribute(self.runtime_context.CALIBRATION_FRAME_CLASS)

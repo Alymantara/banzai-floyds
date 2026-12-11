@@ -1,3 +1,4 @@
+import os
 from banzai.settings import *  # noqa: F401,F403
 import banzai_floyds
 
@@ -117,6 +118,17 @@ FRINGE_TELLURIC_TEMPLATE_SIGMA = 9.0
 # standards of that slit and stored in the phase master (work/banzai_run/make_master_phase.py --residual)
 FRINGE_RESIDUAL_TEMPLATE = True
 FRINGE_PHASE_SOURCE = 'stacked'
+# Emission lines left out of the harmonic fringe fit (besides the strong lines it finds itself): a table of targets
+# (csv with name, ra_deg, dec_deg, redshift) whose catalogue lines (harmonic_fringe_utils.AGN_LINES) are masked at
+# the target's redshift; frames are matched by position within 30 arcsec. AVA writes it from ava.db.
+FRINGE_EMISSION_REDSHIFTS = os.environ.get('BANZAI_FLOYDS_REDSHIFTS')
+# Gaussian prior (zero mean, width in ln T) on the fringe amplitude of the nodes at or blueward of the wavelength
+# (A): the real fringes are 1-3 per cent there and the lamp phase is noisy, so without it the fit absorbs emission
+# lines (NGC 4051 H-alpha, the [O I] and [S II] lines of most AGN; AVA, Dec 2026). 2 per cent: on 25 AGN spectra,
+# narrow lines -1.5 per cent and H-alpha profiles 1.4 per cent (from -19 and 22), with the fringe residual between
+# the lines at 6300-7000 A 1.96 per cent (1.85 without the prior; tighter priors leave real fringes, 2.24 at 1 per
+# cent)
+FRINGE_AMPLITUDE_PRIOR = (7000.0, 0.02)
 FRINGE_TELLURIC_BLEND = (8850.0, 8950.0)
 # Long-scale structure removed from the lamp pattern before taking its phase (pixels), blueward of the blend range
 FRINGE_PHASE_HIGHPASS = 31

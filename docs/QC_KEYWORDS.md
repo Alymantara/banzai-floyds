@@ -32,6 +32,10 @@ a definition or threshold increases it.
 | `L1FWHSRC`, `L1SHPSRC` | Source of the profile width / shape per order: `fit`, `star` (stored), `gaussian` |
 | `L1BKNK1/2`, `L1BKMW1/2` | Sky-spline knots; half width (profile sigma) of the object mask in the sky fit |
 | `L1FRGRES` | Fringe residual ratio after the harmonic fringe fit |
+| `L1FRGEML` | Emission-line ranges left out of (and bridged in) the harmonic fringe fit (A) |
+| `L1FRGZ` | Target redshift used for the catalogue lines (-1: target not in `BANZAI_FLOYDS_REDSHIFTS`) |
+| `L1FRGPRI` | Amplitude prior of the fringe fit (sigma in ln T, nodes at or blueward of the wavelength) |
+| `L1SNSFIX`, `L1SNSFAC`, `L1FRGFIX` | Set by `banzai_floyds_recalibrate`: version of the reference change, flux factor applied, fringe correction redone |
 | `L1FLXNST`, `L1FLXGRY` | Standards in the flux ensemble; max/min grey factor among them |
 | `L1WZP1/2` | Telluric wavelength zero point applied (A) |
 | `L1OBJDET` | Object detected |
@@ -64,6 +68,9 @@ a definition or threshold increases it.
 | `L1QSEE1`, `L1QSEE2` | Measured FWHM of the object along the slit (arcsec) at 7000 / 4500 A: the seeing in the slit | 1.4-4 |
 | `L1QPOFF` | Object offset along the slit from the order centre (arcsec, red order) | +-2.3 |
 | `L1QSTDGR` | Standards only: light collected relative to the clear ensemble of the other standards (S_ensemble / S_self, 5500-6500 A); low = clouds or a missed acquisition | 0.6-1.3 |
+| `L1QSNLN` | Standards only: largest narrow feature of ln S at the stellar line positions (H-delta, H-gamma, He II 4686, H-beta): mean within 6 A of a line minus a line through 30-50 A sidebands, per cent. A reference that misses the star's lines leaves 6-16 | -1 to 3 |
+| `L1QSNRD` | Standards only: largest departure of the red-order ln S from a cubic over 5000-8500 A; a fit that ran away in the fringe region gives 0.7-1 | OGG 0.05, COJ 0.2 |
+| `L1SNSREF`, `L1SNSMSK` | Standards only: the reference spectrum used (SOURCE of the reference file) and the stellar lines masked in the fit (MASKLINE) | |
 | `L1QSTDDT`, `L1QSTDSP` | Science only: days to the nearest / farthest standard in the flux ensemble | 0.1-6 |
 | `L1QFLAG` | Bitmask of the flags below | 0 |
 | `L1QFLAGS` | Names of the flags set, comma separated, or `OK` | `OK` |
@@ -86,6 +93,8 @@ a definition or threshold increases it.
 | 2048 | `NOOBJ` | `L1OBJDET` false | |
 | 4096 | `SEEING` | `L1QSEE1` or `L1QSEE2` > 1.5 x slit width | slit losses that depend on wavelength |
 | 8192 | `CRBIN` | `L1QCRB1` or `L1QCRB2` > 0 | |
+| 16384 | `SENSLINE` | \|`L1QSNLN`\| > 4 | standard whose reference does not reproduce its lines (before Dec 2026: Feige 110 9.5, HZ 44 10.7, BD+28 4211 7.9) |
+| 32768 | `SENSRED` | `L1QSNRD` > 0.5 | red-order sensitivity ran away (BD+28 4211 2026-10-23: 0.98) |
 
 Thresholds were set from the distributions of the 317 science and standard products of the final v3 reductions
 of COJ and OGG, just outside the normal range above, and checked against the frames found by hand (RM report).

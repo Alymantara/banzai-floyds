@@ -80,3 +80,4 @@ banzai_floyds_make_phase_master = "banzai_floyds.fringe_masters:phase_master_mai
 banzai_floyds_make_residual_template = "banzai_floyds.fringe_masters:residual_template_main"
 banzai_floyds_offline = "banzai_floyds.offline:main"
 banzai_floyds_qc = "banzai_floyds.qc_products:main"
+banzai_floyds_recalibrate = "banzai_floyds.recalibrate:main"

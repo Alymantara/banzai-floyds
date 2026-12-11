@@ -33,7 +33,9 @@ FLAGS = [('XJIT', 1, 'extracted flux scatters more than 2.5x its errors bin to b
          ('FRINGE', 1024, 'fringe residual ratio above 0.75'),
          ('NOOBJ', 2048, 'no object detected'),
          ('SEEING', 4096, 'measured seeing wider than 1.5 times the slit'),
-         ('CRBIN', 8192, 'bins masked because cosmic-ray flags removed most of their profile weight')]
+         ('CRBIN', 8192, 'bins masked because cosmic-ray flags removed most of their profile weight'),
+         ('SENSLINE', 16384, 'standard: its sensitivity has a feature above 4 per cent at its stellar lines'),
+         ('SENSRED', 32768, 'standard: red-order sensitivity departs from a smooth curve by more than 0.5 in ln S')]
 
 
 def robust_std(x):
@@ -189,7 +191,9 @@ def quality_flags(meta):
              'FRINGE': get('L1FRGRES', 0.0) > 0.75,
              'NOOBJ': not bool(get('L1OBJDET', True)),
              'SEEING': worst('L1QSEE') > 1.5 * float(get('APERWID', np.inf)),
-             'CRBIN': worst('L1QCRB') > 0}
+             'CRBIN': worst('L1QCRB') > 0,
+             'SENSLINE': abs(get('L1QSNLN', 0.0)) > 4.0,
+             'SENSRED': get('L1QSNRD', 0.0) > 0.5}
     bits, names = 0, []
     for name, bit, _ in FLAGS:
         if tests[name]:

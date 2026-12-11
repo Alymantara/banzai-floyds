@@ -6,6 +6,41 @@ rm-improvements (unreleased; fork Alymantara/banzai-floyds)
 
 Improved reduction for reverberation mapping (see docs/INSTALL_RM.md; all on by default):
 
+- Flux-standard references (AVA, Dec 2026). Most references were blurrier than FLOYDS at the stars' own lines, so
+  the sensitivity absorbed the missing line depth: every spectrum calibrated with Feige 110 had +7.5 per cent at
+  observed H-beta and +4 at He II 4686, H-gamma and H-delta (HZ 44 +6.7, Feige 66 +8.2, GD 108 +10.9, BD+28 4211
+  +4.5). Validated against the FLOYDS standards of the AVA VM (2016-2026, docs in work/standards_reference_table.md):
+  Feige 110, HZ 44, Feige 34 and G 191-B2B now use the HST CALSPEC STIS spectra (Bohlin et al. 2020) with their
+  resolution in a `fwhm` column, and are smoothed only by the difference in quadrature (`reference_smoothing_sigma`);
+  the lines no reference reproduces (FLOYDS line strength >= 1.05 x reference) are listed per star in the header
+  keyword MASKLINE and left out of the fit, bridged by the 20 A spline, which still follows the instrument's 50-150 A
+  features (`reference_line_mask`). `scripts/make_standard_references.py` rebuilds the files; the superseded ones are
+  kept in `data/standards/superseded/`. On the 2026 Fairall 9 spectra the step at observed H-beta between the EG 274
+  and the Feige 110 periods falls from -7.6 to -1.4 per cent (He II, H-gamma, H-delta within 1 per cent).
+- New quality keywords for standards: `L1QSNLN` (feature of the sensitivity at the stellar lines; flag SENSLINE
+  above 4 per cent) and `L1QSNRD` (red-order sensitivity departing from a smooth curve; flag SENSRED above 0.5),
+  plus `L1SNSREF` and `L1SNSMSK`.
+- Harmonic fringe fit and emission lines (AVA, Dec 2026). Through its 150 A high-pass the fit took AGN emission
+  lines for fringes, chiefly blueward of 7000 A where the real fringes are 1-3 per cent and the lamp phase is noisy:
+  NGC 4051 H-alpha was split into two peaks in 39 of 121 spectra, and on 25 AGN spectra of 2017-2026 (both 2 m) the
+  narrow lines lost a median 19 per cent of their equivalent width ([O I], [S II], [Fe VII] of Fairall 9 25 per cent).
+  The fit now leaves out, and bridges in the high-pass, (a) strong lines found in the spectrum (6100-7000 A, 30 per
+  cent above a 300 A median, 5 sigma, two adjacent unmasked bins; `emission_line_ranges`) and (b) the AGN line
+  catalogue at the target's redshift blueward of 7500 A (`catalogue_line_ranges`; redshifts from the csv named by
+  the environment variable `BANZAI_FLOYDS_REDSHIFTS`, matched within 30 arcsec, `scripts/make_redshift_table.py`
+  writes it from ava.db), and puts a 2 per cent Gaussian prior on the fringe amplitude of the nodes at or blueward
+  of 7000 A (`FRINGE_AMPLITUDE_PRIOR`). On the 25 AGN: narrow lines -1.5 per cent, H-alpha profile changes 1.4 per
+  cent (84th percentile, from 22); fringe residual 7750-8900 A unchanged (AGN 3.3, standards 1.6 per cent), and
+  between the lines at 6300-7000 A 1.96 per cent (2.2 before). Keywords `L1FRGEML`, `L1FRGZ`, `L1FRGPRI`. The fit
+  itself is `fringe.harmonic_fringe_1d`, shared by the stage and the recalibration tool.
+- `banzai_floyds_recalibrate --fringe` redoes the harmonic fringe correction of science products already reduced,
+  from their `-2d` (BINNED2D, ORDERS, WAVELENGTH) and their lamp pattern; red bins whose stored correction was zero
+  (the 9300-9700 A water band of some products, where the flux was off by up to 10^30) become NaN.
+- `banzai_floyds_recalibrate` (`banzai_floyds/recalibrate.py`): recalibrates products already reduced after a change
+  of references, exactly and without reducing again: each standard's stored sensitivity is scaled by the ratio of its
+  refits with the new and the old reference, each product's 9-standard ensemble is rebuilt with the old and the new
+  sensitivities, and its fluxes are scaled by new / old (`--dry-run` reports the changes).
+
 - Arcs with an unphysical wavelength solution (wavelength not increasing along an order, or a dispersion more than
   a factor 2 from nominal) are marked bad when made and refused when loaded (the frame is skipped, an arc fits
   without the warm start). The sky fit skips an order with a non-positive dispersion, and `adaptive_knots` raises

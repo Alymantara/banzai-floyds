@@ -58,7 +58,11 @@ def get_standard(ra, dec, runtime_context, offset_threshold=5):
              'frameid': found_standard.frameid,
              'filename': found_standard.filename},
             runtime_context)
-        return Table(found_standard[0][1].data)
+        # the reference's header keywords travel with it: MASKLINE (lines to leave out of the sensitivity fit) and
+        # SOURCE; a 'fwhm' column, when present, is the reference's own resolution (A)
+        header = found_standard[0][0].header
+        meta = {key: header[key] for key in ('MASKLINE', 'SOURCE') if key in header}
+        return Table(found_standard[0][1].data, meta=meta)
     else:
         return None
 

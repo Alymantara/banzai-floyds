@@ -53,14 +53,94 @@ def expected_standard_flux(data, order_id: int, flux_standard, wavelengths, elev
     so that the sensitivity is the instrument's alone, and in the red order the telluric absorption.
     """
     lsf_sigma = wavelengths.lsf_sigma_angstroms(order_id)
+    smoothing = reference_smoothing_sigma(flux_standard, lsf_sigma, np.min(data['wavelength']),
+                                          np.max(data['wavelength']))
     expected_flux = standard_at_resolution(data['wavelength'], flux_standard['wavelength'], flux_standard['flux'],
-                                           lsf_sigma)
+                                           smoothing)
     expected_flux *= airmass_extinction(data['wavelength'], elevation, airmass)
     # Only correct the red order for telluric. It causes significant problems in the blue
     if order_id == 1:
         expected_flux *= telluric_utils.estimate_telluric(data['wavelength'], airmass, elevation, lsf_sigma,
                                                           telluric_model=telluric_model)
     return expected_flux
+
+
+def reference_smoothing_sigma(flux_standard, lsf_sigma: float, wavelength_min: float, wavelength_max: float) -> float:
+    """Gaussian sigma (A) to smooth a reference spectrum by to reach the FLOYDS resolution.
+
+    A reference with a 'fwhm' column (its own resolution, A; HST CALSPEC) is smoothed only by the difference in
+    quadrature over the order's range, so its lines keep the depth FLOYDS sees. Without the column (references much
+    sharper than FLOYDS) the whole line-spread sigma is used, as before. The result is never below a quarter of
+    the line-spread sigma."""
+    if 'fwhm' not in getattr(flux_standard, 'colnames', []):
+        return lsf_sigma
+    w = np.asarray(flux_standard['wavelength'], float)
+    in_range = (w >= wavelength_min) & (w <= wavelength_max)
+    if not np.any(in_range):
+        return lsf_sigma
+    own = float(np.median(np.asarray(flux_standard['fwhm'], float)[in_range])) / 2.355
+    return float(np.sqrt(max(lsf_sigma ** 2 - own ** 2, (0.25 * lsf_sigma) ** 2)))
+
+
+def parse_line_mask(keyword) -> list:
+    """(wavelength, half-width) pairs from a reference's MASKLINE keyword ('4861.3/20 4340.5/20'); [] if absent."""
+    pairs = []
+    for item in str(keyword or '').split():
+        try:
+            centre, half = item.split('/')
+            pairs.append((float(centre), float(half)))
+        except ValueError:
+            continue
+    return pairs
+
+
+def reference_line_mask(wavelength: np.ndarray, flux_standard) -> np.ndarray:
+    """True where a point may enter the sensitivity fit: outside the lines the star's reference does not reproduce
+    (MASKLINE in its header, kept in the table meta by dbs.get_standard). The spline bridges the masked lines from
+    the data on either side (empty knot intervals are merged, see sensitivity_knots), so it still follows the
+    instrument's broader features."""
+    keep = np.ones(np.shape(wavelength), bool)
+    for centre, half in parse_line_mask(getattr(flux_standard, 'meta', {}).get('MASKLINE')):
+        keep &= np.abs(np.asarray(wavelength, float) - centre) > half
+    return keep
+
+
+# Lines at which a sensitivity must not have a narrow feature of its own (the stellar lines of the standards)
+SENSITIVITY_CHECK_LINES = (4101.7, 4340.5, 4685.7, 4861.3)
+
+
+def line_imprint(wavelength: np.ndarray, sensitivity: np.ndarray, lines=SENSITIVITY_CHECK_LINES,
+                 core=6.0, sides=(30.0, 50.0)) -> float:
+    """Largest narrow feature of ln S at the standard-star line positions, per cent: the mean of ln S within `core`
+    A of a line minus a straight line through its sidebands (`sides` A away). The instrument's own features are
+    50-150 A wide and mostly cancel; a reference that misses a stellar line leaves 3-10 per cent."""
+    w = np.asarray(wavelength, float)
+    log_s = np.log(np.asarray(sensitivity, float))
+    worst = 0.0
+    for centre in lines:
+        offset = w - centre
+        side = (np.abs(offset) >= sides[0]) & (np.abs(offset) <= sides[1]) & np.isfinite(log_s)
+        inside = (np.abs(offset) <= core) & np.isfinite(log_s)
+        if side.sum() < 4 or inside.sum() < 1 or (offset[side] < 0).sum() < 2 or (offset[side] > 0).sum() < 2:
+            continue
+        fit = np.polyfit(offset[side], log_s[side], 1)
+        value = 100 * float(np.mean(log_s[inside] - np.polyval(fit, offset[inside])))
+        worst = value if abs(value) > abs(worst) else worst
+    return worst
+
+
+def red_runaway(wavelength: np.ndarray, sensitivity: np.ndarray, domain=(5000.0, 8500.0)) -> float:
+    """Largest departure of the red-order ln S from a cubic in wavelength over `domain`: a normal response stays
+    within ~0.2, a fit that ran away in the fringe region departs by 0.5 or more. The domain stops short of the
+    water band at 9300-9700 A, where ln S follows the telluric transmission built into the expected flux, and the
+    steep fall of the COJ response from ~8700 A."""
+    w = np.asarray(wavelength, float)
+    log_s = np.log(np.asarray(sensitivity, float))
+    keep = (w > domain[0]) & (w < domain[1]) & np.isfinite(log_s)
+    if keep.sum() < 10:
+        return np.nan
+    x = (w[keep] - np.mean(domain)) / np.ptp(domain)
+    return float(np.max(np.abs(log_s[keep] - np.polyval(np.polyfit(x, log_s[keep], 3), x))))
 
 
 def sensitivity_knots(wavelength: np.ndarray, knot_spacing: float, fringe_knot_spacing: float,

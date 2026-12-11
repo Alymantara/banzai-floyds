@@ -29,6 +29,87 @@ JOINT_TELLURIC_BANDS = [(6255, 6335), (6850, 7090), (7135, 7400), (7870, 8050), 
 JOINT_TELLURIC_MASK = [(7560, 7720), (8900, 9300)]
 
 
+# Emission lines of AGN in and near the fringe-fit range (rest wavelength in air, A; half-width of the masked window
+# in A, observed: the narrow lines at the FLOYDS resolution of a wide slit, the broad Balmer lines over their core)
+AGN_LINES = {'He I 5876': (5875.6, 25.0), '[Fe VII] 6087': (6087.0, 20.0), '[O I] 6300': (6300.3, 20.0),
+             '[S III] 6312': (6312.1, 15.0), '[O I] 6364': (6363.8, 20.0), '[Fe X] 6375': (6374.5, 15.0),
+             'H-alpha + [N II]': (6562.8, 70.0), 'He I 6678': (6678.2, 20.0), '[S II] 6716': (6716.4, 20.0),
+             '[S II] 6731': (6730.8, 20.0), 'He I 7065': (7065.2, 20.0), '[Ar III] 7136': (7135.8, 20.0),
+             '[O II] 7320': (7319.9, 20.0), '[O II] 7330': (7330.2, 20.0), '[Ar III] 7751': (7751.1, 20.0),
+             'O I 8446': (8446.4, 25.0), 'Ca II 8498': (8498.0, 20.0), 'Ca II 8542': (8542.1, 20.0),
+             'Ca II 8662': (8662.1, 20.0), '[S III] 9069': (9068.6, 20.0), 'Pa-epsilon': (9545.9, 30.0)}
+
+
+def catalogue_line_ranges(redshift, lines=AGN_LINES, max_wavelength=7500.0):
+    """Observed ranges (A) of the catalogue's emission lines at `redshift`, overlapping ranges merged, for the lines
+    observed blueward of `max_wavelength`. Redward of ~7500 A the fringes are 5-30 per cent and well constrained by
+    the data: masking the lines there (O I 8446, the Ca II triplet, [S III] 9069) leaves the fringes under them badly
+    interpolated (the residual in the clean windows rose from 3.3 to 8.6 per cent on 25 AGN spectra)."""
+    if redshift is None or not np.isfinite(redshift):
+        return []
+    ranges = sorted((rest * (1 + redshift) - half, rest * (1 + redshift) + half) for rest, half in lines.values()
+                    if rest * (1 + redshift) < max_wavelength)
+    merged = []
+    for lo, hi in ranges:
+        if merged and lo <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(hi, merged[-1][1]))
+        else:
+            merged.append((lo, hi))
+    return [(float(lo), float(hi)) for lo, hi in merged]
+
+
+def merge_ranges(*lists):
+    """One sorted list of (min, max) ranges with overlaps merged."""
+    merged = []
+    for lo, hi in sorted(r for ranges in lists for r in ranges):
+        if merged and lo <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(hi, merged[-1][1]))
+        else:
+            merged.append((lo, hi))
+    return merged
+
+
+def emission_line_ranges(wavelength, flux, contrast=0.3, long=300.0, pad=30.0, min_wavelength=6100.0,
+                         max_wavelength=7000.0, error=None, nsigma=5.0):
+    """Wavelength ranges of the target's strong emission lines in the red order, to leave out of the fringe fit.
+
+    The fit works on the 150 A high-pass of ln flux, through which a broad emission line passes: with nothing to stop
+    it, the fringe model absorbs the line (NGC 4051 H-alpha, 4 x its continuum: corrections of 0.75-1.7 under the
+    line, where the real fringes are 2-3 per cent). A line is where the flux exceeds a `long` A running median by
+    more than `contrast` (the fringes reach about 16 per cent) and, with `error`, by `nsigma` errors, in at least two
+    adjacent bins; each range is padded by `pad` A for the wings. The
+    fringe amplitude across a masked line is interpolated by the model's hat functions, as across the telluric
+    bands. Returns a list of (min, max) in A."""
+    wavelength = np.asarray(wavelength, float)
+    flux = np.asarray(flux, float)
+    order = np.argsort(wavelength)
+    wavelength, flux = wavelength[order], flux[order]
+    error = None if error is None else np.asarray(error, float)[order]
+    good = np.isfinite(flux)
+    if good.sum() < 20:
+        return []
+    filled = np.interp(wavelength, wavelength[good], flux[good])
+    step = np.median(np.diff(wavelength))
+    continuum = median_filter(filled, max(int(long / step), 3) | 1, mode='nearest')
+    # redward of `max_wavelength` the fringes (5-30 per cent) and the telluric bands would pass for lines: there the
+    # known lines come from the catalogue at the target's redshift (catalogue_line_ranges) instead
+    line = (filled > (1.0 + contrast) * continuum) & (continuum > 0) & (wavelength > min_wavelength) & \
+        (wavelength < max_wavelength)
+    if error is not None:
+        # a line, not noise (a spectrum of S/N 4 crosses the contrast on its own): significant in each bin, and in
+        # at least two adjacent bins
+        line &= np.nan_to_num(filled - continuum) > nsigma * np.where(np.isfinite(error) & (error > 0), error, np.inf)
+    line &= np.convolve(line.astype(int), [1, 1, 1], mode='same') >= 2
+    ranges = []
+    for i in np.flatnonzero(line):
+        lo, hi = wavelength[i] - pad, wavelength[i] + pad
+        if ranges and lo <= ranges[-1][1]:
+            ranges[-1] = (ranges[-1][0], hi)
+        else:
+            ranges.append((lo, hi))
+    return [(float(lo), float(hi)) for lo, hi in ranges]
+
+
 def telluric_template_columns(wavelength, order, sigma=9.0, bands=JOINT_TELLURIC_BANDS, template=None, pad=30.0):
     """ln of a smooth telluric transmission template (Matheson et al. 2000, convolved to `sigma` Angstroms), one
     column per band (zero outside band +- `pad`), for the joint fringe + telluric fit. Inside the bands the fringes
@@ -117,7 +198,7 @@ def _highpass_long(wavelength, values, long=150.0):
 
 def fit_fringe_harmonic(binned, extracted, maps, flux_key='fluxraw_optimal', order_id=1, nodes=HARMONIC_NODES,
                         mask=TELLURIC_1D_MASK, clip_sigma=5.0, n_iter=3, coefficients=None, long=150.0,
-                        extra_columns=None, extra_nonnegative=True):
+                        extra_columns=None, extra_nonnegative=True, bridge=(), amplitude_prior=None):
     """Fit (or, with `coefficients`, only evaluate) the harmonic fringe model on an extraction made without fringe
     correction. Returns dict with 'coefficients', 'fringe1d' (T - 1 on the rows of `extracted`, so that
     `apply_fringe_1d` divides by T), 'residual_ratio' (rms of the high-passed ln flux after/before, fitted pixels).
@@ -126,7 +207,17 @@ def fit_fringe_harmonic(binned, extracted, maps, flux_key='fluxraw_optimal', ord
     of 'fringe1d', e.g. ln of a telluric template per absorption band, so the fringes inside the bands are fitted
     instead of interpolated; their coefficients are returned as 'extra_coefficients'. With `extra_nonnegative`, a
     column whose coefficient comes out negative (a telluric band fitted as emission, e.g. a broad emission line of
-    the target falling in the band) is dropped and the fit repeated."""
+    the target falling in the band) is dropped and the fit repeated.
+
+    `bridge` lists ranges (A) where ln flux is replaced by a straight line between their edges before the high-pass
+    (the target's emission lines, see emission_line_ranges): left in, a strong line lifts the running median of the
+    high-pass over the pixels beside it, which the fringe model would then fit. Pass them in `mask` too.
+
+    `amplitude_prior` = (wavelength, sigma): the fringe coefficients of the nodes at or blueward of `wavelength` get
+    a Gaussian prior centred on zero with width `sigma` (in ln T, i.e. a fractional fringe amplitude). Blueward of
+    ~7000 A the real fringes are 1-3 per cent and the lamp phase is noisy, so the fit is otherwise free to absorb an
+    emission line nobody listed; the prior is added as rows of the least-squares problem, scaled by the noise of the
+    data, so it only matters where the data do not constrain the amplitude."""
     rows = np.flatnonzero(np.asarray(extracted['order']) == order_id)
     wavelength = np.asarray(extracted['wavelength'], float)[rows]
     flux = np.asarray(extracted[flux_key], float)[rows]
@@ -137,6 +228,11 @@ def fit_fringe_harmonic(binned, extracted, maps, flux_key='fluxraw_optimal', ord
     if good.sum() < 100:
         return {'coefficients': None, 'fringe1d': fringe1d, 'residual_ratio': np.nan}
     log_flux = np.interp(wavelength, wavelength[good], np.log(flux[good]))
+    for lo, hi in bridge:
+        inside = (wavelength > lo) & (wavelength < hi)
+        outside = ~inside
+        if inside.any() and outside.sum() > 2:
+            log_flux[inside] = np.interp(wavelength[inside], wavelength[outside], log_flux[outside])
     basis = []
     for image in maps:
         keys, projected = project_fringe(binned, image, order_id)
@@ -155,11 +251,33 @@ def fit_fringe_harmonic(binned, extracted, maps, flux_key='fluxraw_optimal', ord
     before = np.std(data[use])
     if coefficients is None:
         active = np.abs(design[use]).sum(axis=0) > 0
+        prior_columns = np.zeros(design.shape[1], bool)
+        prior_weight = np.zeros(design.shape[1])
+        if amplitude_prior is not None:
+            limit, prior_sigma = amplitude_prior
+            node_of_column = np.array([nodes[j] for _ in basis for j in range(len(nodes))])
+            prior_columns[:n_fringe] = node_of_column <= limit
+            # the prior is on the fringe amplitude a coefficient produces, not on the coefficient: a column's
+            # amplitude is sqrt(2) times its rms where its hat function is non-zero (the projected lamp phase
+            # averages to well below 1 across a wide profile)
+            for i in np.flatnonzero(prior_columns):
+                support = use & (np.abs(raw_columns[i]) > 0)
+                amplitude = np.sqrt(2 * np.mean(raw_columns[i][support] ** 2)) if support.any() else 0.0
+                prior_weight[i] = amplitude / prior_sigma
+            prior_columns &= prior_weight > 0
         for _ in range(len(columns) - n_fringe + 1):
             coefficients = np.zeros(design.shape[1])
             fit_use = use.copy()
+            scale = 1.4826 * np.median(np.abs(data[use] - np.median(data[use])))
             for _ in range(n_iter):
-                solution, *_ = np.linalg.lstsq(design[fit_use][:, active], data[fit_use], rcond=None)
+                a_matrix, b_vector = design[fit_use][:, active], data[fit_use]
+                if prior_columns.any() and scale > 0:
+                    prior_rows = np.flatnonzero(prior_columns[active])
+                    penalty = np.zeros((prior_rows.size, a_matrix.shape[1]))
+                    penalty[np.arange(prior_rows.size), prior_rows] = scale * prior_weight[active][prior_rows]
+                    a_matrix = np.vstack([a_matrix, penalty])
+                    b_vector = np.concatenate([b_vector, np.zeros(prior_rows.size)])
+                solution, *_ = np.linalg.lstsq(a_matrix, b_vector, rcond=None)
                 coefficients[active] = solution
                 residual = data - design @ coefficients
                 scale = 1.4826 * np.median(np.abs(residual[fit_use]))
