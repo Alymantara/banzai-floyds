@@ -13,7 +13,8 @@ precision (`calibrate_counts`). So the products are recalibrated from their coun
    (--db: not is_bad in the calibration database) of its camera nearest in time within +-90 d, with their new
    sensitivities, grey-normalised as in FluxCalibrator. This does not depend on which standards existed when the
    product was reduced (many products were reduced before all their standards were: L1FLXNST 3 where 9 exist now),
-   so the level of a product can change by a grey factor as well as the shape; L1FLXNST is updated.
+   so the level of a product can change by a grey factor as well as the shape; L1FLXNST is updated. With fewer
+   than 3 good standards within 90 d the stored sensitivity is kept (no L1SNSFIX), but the fringe is redone.
 
 Standards are calibrated with their own new sensitivity, and their sensitivity quality keywords (L1QSNLN, L1QSNRD)
 and flags are recomputed. New products are written to a separate folder with the same names; the header records the
@@ -268,11 +269,15 @@ def recalibrate(standard_roots, product_patterns, out_dir, dry_run=False, days=9
                                                   grey_window=settings.FLUX_GREY_WINDOW,
                                                   clear_fraction=settings.FLUX_GREY_CLEAR_FRACTION)
             if sensitivity is None:
-                report.append((name, np.nan, np.nan, f'{len(nearby)} standards within {days:.0f} d: unchanged'))
-                continue
-            members = len(nearby)
-            stars = sorted({str(fits.getheader(standards[k]).get('OBJECT')) for k in nearby})
-            note = f'{members} standards (was {header.get("L1FLXNST")}): {" ".join(stars)}'
+                # too few standards for an ensemble: keep the stored sensitivity (the fringe is still redone)
+                with fits.open(path) as hdul:
+                    sensitivity = Table(hdul['SENSITIVITY'].data)
+                members = None
+                note = f'{len(nearby)} standards within {days:.0f} d: sensitivity kept'
+            else:
+                members = len(nearby)
+                stars = sorted({str(fits.getheader(standards[k]).get('OBJECT')) for k in nearby})
+                note = f'{members} standards (was {header.get("L1FLXNST")}): {" ".join(stars)}'
         new_fringe, fringe_info = None, None
         if fringe and not is_standard:
             new_fringe, fringe_info = redo_fringe(path, patterns, redshift_table)
@@ -316,7 +321,7 @@ def recalibrate(standard_roots, product_patterns, out_dir, dry_run=False, days=9
                                                   'Sensitivity feature at stellar lines (per cent)'),
                                       'L1QSNRD': (round(runaway, 3) if np.isfinite(runaway) else -1.0,
                                                   'Red-order sensitivity departure from smooth (ln)')})
-            else:
+            elif members is not None:
                 primary['L1FLXNST'] = (members, 'Standards in the flux ensemble')
             if new_fringe is not None:
                 lines, redshift, prior = fringe_info['lines'], fringe_info['redshift'], fringe_info['prior']
@@ -327,7 +332,8 @@ def recalibrate(standard_roots, product_patterns, out_dir, dry_run=False, days=9
                 primary['L1FRGPRI'] = (f'{prior[1]:.3f} <= {prior[0]:.0f} A' if prior else 'none',
                                        'Fringe amplitude prior (ln T sigma, nodes)')
                 primary['L1FRGFIX'] = (RECALIBRATION_VERSION, 'Fringe correction redone (emission lines, prior)')
-            primary['L1SNSFIX'] = (RECALIBRATION_VERSION, 'Recalibrated for new standard references')
+            if is_standard or members is not None:
+                primary['L1SNSFIX'] = (RECALIBRATION_VERSION, 'Recalibrated for new standard references')
             primary['L1SNSFAC'] = (round(median, 5), 'Median new / stored flux of the recalibration')
             os.makedirs(out_dir, exist_ok=True)
             hdul.writeto(os.path.join(out_dir, name), overwrite=True)

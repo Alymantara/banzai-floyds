@@ -114,3 +114,23 @@ def test_line_imprint_and_red_runaway_measures_and_flags():
     assert 'SENSLINE' in quality_flags({'L1QSNLN': 8.0})[1]
     assert 'SENSRED' in quality_flags({'L1QSNRD': 0.9})[1]
     assert not {'SENSLINE', 'SENSRED'} & set(quality_flags({'L1QSNLN': 2.0, 'L1QSNRD': 0.2})[1])
+
+
+def test_calibrate_counts_matches_the_pipeline_stages():
+    from astropy.table import Table
+    from banzai_floyds.recalibrate import calibrate_counts
+    from banzai_floyds.utils.flux_utils import flux_calibrate
+    w = np.concatenate([np.linspace(3300, 5700, 50), np.linspace(5000, 10000, 60)])
+    order = np.array([2] * 50 + [1] * 60)
+    counts = 1000 + 100 * np.sin(w / 300)
+    data = Table({'wavelength': w, 'order': order, 'fluxraw_optimal': counts, 'fluxrawerr_optimal': np.sqrt(counts),
+                  'fluxraw_unweighted': counts, 'fluxrawerr_unweighted': np.sqrt(counts)})
+    sensitivity = Table({'wavelength': w, 'order': order, 'sensitivity': 1e-15 * (1 + w / 1e4)})
+    header = {'HEIGHT': 3055.0, 'AIRMASS': 1.3, 'EXPTIME': 600.0}
+    telluric = Table({'wavelength': w[order == 1], 'telluric': np.where(w[order == 1] > 7600, 0.7, 1.0)})
+    expected = flux_calibrate(data.copy(), sensitivity, 3055.0, 1.3, 600.0, raw_key='fluxraw_optimal',
+                              error_key='fluxrawerr_optimal', flux_key='flux_optimal',
+                              flux_error_key='fluxerror_optimal')
+    expected['flux_optimal'][order == 1] /= telluric['telluric']
+    result = calibrate_counts(data.copy(), sensitivity, header, telluric)
+    np.testing.assert_allclose(result['flux_optimal'], expected['flux_optimal'], rtol=1e-12)
