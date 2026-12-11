@@ -57,7 +57,7 @@ The lamp patterns (`L1IDFRNG` in each header: phase masters or `-w91` lamp flats
 
 ```bash
 cd /data/ava/banzai-floyds          # the VM checkout
-git fetch && git checkout sensfunc-references
+git fetch && git checkout rm-improvements && git pull   # e346baa or later
 /data/ava/miniforge3/envs/banzai/bin/pip install -e .
 /data/ava/miniforge3/envs/banzai/bin/python -m pytest -q banzai_floyds/tests --ignore=banzai_floyds/tests/test_e2e.py
 ```
